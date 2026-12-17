@@ -13,19 +13,29 @@
 
 use nv_rs_abi::NvStatus;
 
-/// Chips whose signed runtime takes the PMU clock path: GP102 and GP107, and the GP104
-/// GTX 1070 Ti only with `gp104_runtime_boost=1` (its board scope is checked where the clock
-/// path is prepared).
+/// Chips whose signed runtime takes the PMU clock path: GP102, GP106 and GP107, and the
+/// GP104 GTX 1070 Ti only with `gp104_runtime_boost=1` (board scopes are checked where the
+/// clock path is prepared).
 pub const fn runtime_clock_chip(
     id: crate::gpu::legacy_hal::chip::ChipId,
     gp104_runtime_boost: bool,
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
     match id {
-        ChipId::Gp102 | ChipId::Gp107 => true,
+        ChipId::Gp102 | ChipId::Gp106 | ChipId::Gp107 => true,
         ChipId::Gp104 => gp104_runtime_boost,
         _ => false,
     }
+}
+
+/// Chips whose CUDA boost acquire waits for the PMU clock transition before answering
+/// `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080200a`). On GP106 the asynchronous path returns
+/// before STEP28 finishes; the next RM control (GR_SET_CTXSW_PREEMPTION_MODE) can then
+/// race with the transition and leave `cuCtxCreate` spinning in libcuda. Other Pascal
+/// chips keep the asynchronous queue until sampled.
+pub const fn waits_for_clock_transition(id: crate::gpu::legacy_hal::chip::ChipId) -> bool {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    matches!(id, ChipId::Gp106)
 }
 
 pub const ACQUIRE_CUDA: u32 = 0x12;
@@ -217,10 +227,18 @@ mod tests {
         use crate::gpu::legacy_hal::chip::ChipId;
         assert!(!runtime_clock_chip(ChipId::Gp104, false));
         assert!(runtime_clock_chip(ChipId::Gp104, true));
-        for chip in [ChipId::Gp102, ChipId::Gp107] {
+        for chip in [ChipId::Gp102, ChipId::Gp106, ChipId::Gp107] {
             assert!(runtime_clock_chip(chip, false));
         }
-        assert!(!runtime_clock_chip(ChipId::Gp106, true));
+    }
+
+    #[test]
+    fn gp106_waits_for_clock_transition() {
+        use crate::gpu::legacy_hal::chip::ChipId;
+        assert!(waits_for_clock_transition(ChipId::Gp106));
+        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp107] {
+            assert!(!waits_for_clock_transition(chip));
+        }
     }
 
     struct Model {
