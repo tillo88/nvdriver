@@ -116,7 +116,7 @@ bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_cloc
  * Every check in that path still fails closed to boot clocks. */
 static bool gp104_runtime_boost = false;
 module_param(gp104_runtime_boost, bool, 0400);
-MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82) and GTX 1080 (10de:1b80) into the signed-PMU CUDA boost path (default: 0)");
+MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82), GTX 1080 (10de:1b80) and GTX 1070 (10de:1b81) into the signed-PMU CUDA boost path (default: 0)");
 bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
@@ -210,7 +210,7 @@ size_t nv_rs_gp10x_mclk_p0_map_copy(u8 *out, size_t cap)
 }
 static unsigned int gp10x_fan_pmu = 0;
 module_param(gp10x_fan_pmu, uint, 0644);
-MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12; overridable per-BDF via gp10x_fan_pmu_map)");
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 (and GTX 1070, 10de:1b81) PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12; overridable per-BDF via gp10x_fan_pmu_map)");
 u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
 static char gp10x_fan_pmu_map[256] = "";
 module_param_string(gp10x_fan_pmu_map, gp10x_fan_pmu_map, sizeof(gp10x_fan_pmu_map), 0644);
@@ -235,7 +235,7 @@ MODULE_PARM_DESC(gp10x_thermal_trip_c, "Global override for GP102 thermal safety
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) / GTX 1080 (10de:1b80) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) / GTX 1080 (10de:1b80) / GTX 1070 (10de:1b81) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
 static char gp10x_boost3_map[256] = "";
 module_param_string(gp10x_boost3_map, gp10x_boost3_map, sizeof(gp10x_boost3_map), 0444);

@@ -192,7 +192,7 @@ pub struct ScopeProbe {
     pub fuse_subp0: u32,
 }
 
-/// True only for a traced board shape: GP104, `10de:1b82` or `10de:1b80` (`board_for`), RAM strap 0, 4 FBPs, no
+/// True only for a traced board shape: GP104, `10de:1b82`, `10de:1b80` or `10de:1b81` (`board_for`), RAM strap 0, 4 FBPs, no
 /// subpartition fused off (run31 trace lines 49, 109929, 109956, 113361).
 pub fn gp104_gddr5_scope(probe: &ScopeProbe) -> bool {
     let chip = (probe.boot0 >> 20) & 0x1ff;
@@ -965,7 +965,7 @@ mod tests {
         };
         assert!(gp104_gddr5_scope(&ok));
         assert!(!gp104_gddr5_scope(&ScopeProbe {
-            pci_id: 0x1b81_10de,
+            pci_id: 0x1b83_10de,
             ..ok
         }));
         assert!(!gp104_gddr5_scope(&ScopeProbe {
@@ -1154,7 +1154,7 @@ impl Board {
     }
 }
 
-pub const BOARDS: [Board; 2] = [
+pub const BOARDS: [Board; 3] = [
     Board {
         pci_id: PCI_ID_GTX_1070_TI,
         gddr5x: false,
@@ -1170,6 +1170,14 @@ pub const BOARDS: [Board; 2] = [
         up: &UP_P8_TO_P0_GTX_1080,
         down: &DOWN_P0_TO_P8_GTX_1080,
         cold_up: Some(&UP_COLD_P8_TO_P0_GTX_1080),
+    },
+    Board {
+        pci_id: PCI_ID_GTX_1070,
+        gddr5x: false,
+        mclk_p0_khz: MCLK_P0_KHZ,
+        up: &UP_P8_TO_P0_GTX_1070,
+        down: &DOWN_P0_TO_P8_GTX_1070,
+        cold_up: None,
     },
 ];
 
@@ -1608,7 +1616,7 @@ mod gtx1080_tests {
     fn board_table_selects_per_pci_id() {
         assert_eq!(board_for(PCI_ID_GTX_1070_TI).map(|b| b.gddr5x), Some(false));
         assert_eq!(board_for(PCI_ID_GTX_1080).map(|b| b.gddr5x), Some(true));
-        assert!(board_for(0x1b81_10de).is_none());
+        assert!(board_for(0x1b83_10de).is_none());
         let b = board_for(PCI_ID_GTX_1080).unwrap();
         assert_eq!(b.fbpa_050_rmw(0xff10_50fd, false), 0xff10_44fd);
         assert_eq!(b.fbpa_050_rmw(0xff10_44fd, true), 0xff10_50fd);
@@ -1684,5 +1692,447 @@ mod gtx1080_tests {
         check(&UP_P8_TO_P0_GTX_1080, &[0x51]);
         check(&UP_COLD_P8_TO_P0_GTX_1080, &[0x55, 0x56]);
         check(&DOWN_P0_TO_P8_GTX_1080, &[0x52, 0x53, 0x54]);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GTX 1070 (GP104, GDDR5, 10de:1b81) P8 (405 MHz) <-> P0 (4006 MHz).
+//
+// Evidence class: **original-driver mmiotrace observation**, owner-approved capture
+// (2026-12-13, GTX 1070 `10de:1b81`, VBIOS 86.04.26.00.89, NVIDIA 580.178.04, warm: the stock
+// driver was loaded at boot; CUDA open and close). No NVIDIA binary or firmware was disassembled.
+// The four scripts were written by the stock driver through BAR3 before PMU SEQ commands 93,
+// 94, 113 and 114 of session 12 and are byte-identical in all 13 traced sessions. They are made
+// headless with the rule of the 1070 Ti tables above. The P0 script also gets the DRAMPLL divider
+// write that the capture did not need (see `SEQ_1070_P8_TO_P0`).
+//
+// Same as the 1070 Ti on this board: strap `0x101000 = 0x00400080`, 4 FBPs, `0x21c00 = 0`, P8
+// entry state `0x132000 = 0x98010002` / `0x132024 = 0x00043b01`, the SAFE and P0 `0x9a04xx` sets,
+// the `0x900050` speed field (`0x04` / `0x10`), the P0 PLL words and the host writes around the
+// scripts. Different: the memory timing words inside the scripts, an extra training wait in the
+// P0 script, and the way down: the stock driver went P0 -> P8 in one PLL script and one retrain,
+// not through P2 and P5. No script holds a pad-calibration word.
+//
+// Not traced on this board: the stock driver's first load after power-on (`cold_up` is `None`,
+// so a card that is not in the P8 entry state is left alone).
+// ---------------------------------------------------------------------------------------------
+
+pub const PCI_ID_GTX_1070: u32 = 0x1b81_10de;
+
+/// Headless GTX 1070 `SEQ_1070_P8_RETRAIN`: P8 (405 MHz) retrain ahead of the P8 -> P0 switch (trace lines 21220956-21221424, command 93).
+///
+/// Captured script `aacc3afd`, 179 words; without the vblank preamble, the opcode `0x34` item and the
+/// display write: 165 words.
+pub const SEQ_1070_P8_RETRAIN: [u32; 165] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00090021, 0x009a0200, 0x028f9000, 0x009a0910, 0x080c0000,
+    0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310,
+    0x00000001, 0x0002002e, 0x000003e8, 0x000b0021, 0x009a0200, 0x828f9000, 0x009a0314, 0x00000001,
+    0x009a0200, 0x028f9000, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e, 0x000003e8,
+    0x00230021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0x40878fe7, 0x009a1f38,
+    0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x009a0824, 0xc08f8fe7, 0x009a0824,
+    0x40878fe7, 0x001373f4, 0x00011111, 0x001373f4, 0x00011110, 0x001373f4, 0x00011100, 0x001373f4,
+    0x00011110, 0x001373ec, 0x00010000, 0x001373f4, 0x00011111, 0x001373f4, 0x00001111, 0x0000d630,
+    0x00003000, 0x0000d604, 0x00000001, 0x0002002e, 0x0000fa00, 0x000f0021, 0x00100750, 0x04000009,
+    0x00100750, 0x04000001, 0x009a065c, 0x00000000, 0x009a0698, 0x06060606, 0x009a069c, 0x06060606,
+    0x009a0694, 0x060c060c, 0x009a0824, 0x40848fe7, 0x00020013, 0x0000012c, 0x000d0021, 0x009a0604,
+    0x00000001, 0x009a0614, 0x40033e77, 0x009a0610, 0x40033e77, 0x00100778, 0x82000433, 0x009a08e0,
+    0x00000000, 0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0, 0x00090021, 0x009a0314, 0x00000001,
+    0x009a0310, 0x00000001, 0x009a0210, 0x80000000, 0x009a0300, 0x00000125, 0x0002002e, 0x000003e8,
+    0x00070021, 0x009a0200, 0x828f9000, 0x009a0318, 0x00000001, 0x009a0200, 0x028f9000, 0x0002002e,
+    0x000003e8, 0x00090021, 0x009a0978, 0x887a3e0f, 0x009a0830, 0x00271091, 0x009a0910, 0x880a0000,
+    0x009a0914, 0x880a0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974, 0x00030015, 0x0000000f,
+    0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00908974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015, 0x0000000f, 0x0007a120,
+    0x00050021, 0x009a0830, 0x01271091, 0x009a0830, 0x00271091, 0x00030020, 0x00000000, 0x00000000,
+    0x00030021, 0x009a0200, 0x028f9800, 0x00020016, 0x00000000,
+];
+
+/// Headless GTX 1070 `SEQ_1070_P8_TO_P0`: P8 -> P0 `4006 MHz`, REFMPLL `0x132024 = 0x00053401` (trace lines 21221655-21222206, command 94).
+///
+/// Captured script `ece106e3`, 301 words; without the vblank preamble, the opcode `0x34` item and the
+/// display write: 286 words.
+///
+/// One pair is added to the capture: `0x132004 = 0x00010e01`, the DRAMPLL divider, between the two
+/// `0x132000` writes, where the stock driver writes it when the divider does not already hold that value
+/// (1070 Ti `SEQ_P8_TO_P0`; this board's captured script `9a5c6096`). In the traced session it did.
+pub const SEQ_1070_P8_TO_P0: [u32; 288] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0330, 0x00100014, 0x0000d638, 0x00006000,
+    0x0000d604, 0x00000001, 0x0002002e, 0x00004e20, 0x00090021, 0x009a0200, 0x028f9000, 0x009a0910,
+    0x080c0000, 0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021,
+    0x009a0310, 0x00000001, 0x0002002e, 0x000003e8, 0x000d0021, 0x009a0348, 0x00700180, 0x009a0200,
+    0x828f9000, 0x009a0314, 0x00000001, 0x009a0200, 0x028f9000, 0x009a0090, 0x00000061, 0x009a0090,
+    0xc000007f, 0x0002002e, 0x000003e8, 0x00290021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000,
+    0x009a0824, 0xf78c8fe7, 0x009a0d40, 0x0001e020, 0x00100750, 0x04000009, 0x00100750, 0x04000001,
+    0x009a0800, 0x00000000, 0x001373f0, 0x00000003, 0x009a0830, 0x00679090, 0x001373f4, 0x00011111,
+    0x001373f4, 0x00011110, 0x001373f4, 0x00011100, 0x00132020, 0x20030000, 0x00137320, 0x00000000,
+    0x00132030, 0x10000004, 0x00132034, 0x09381000, 0x00132024, 0x00053401, 0x0013202c, 0x00000100,
+    0x00132028, 0x10080010, 0x00132020, 0x20030001, 0x00020000, 0x00020000, 0x00020001, 0x00137390,
+    0x00030015, 0x00020000, 0x0000fa00, 0x000d0021, 0x0013202c, 0x00000300, 0x00132028, 0x10040010,
+    0x001373f4, 0x00001100, 0x00132000, 0x98010000, 0x00132004, 0x00010e01, 0x00132000, 0x98010001,
+    0x00020000, 0x00000002, 0x00020001, 0x00137390, 0x00030015, 0x00000002, 0x0000fa00, 0x001b0021,
+    0x001373f4, 0x00001110, 0x001373ec, 0x00030000, 0x001373f0, 0x00000002, 0x001373f4, 0x00001112,
+    0x001373f4, 0x00000012, 0x009a0808, 0x48080070, 0x009a0200, 0x028f1000, 0x009a0824, 0xf78c8fe5,
+    0x009a0808, 0x4aa80070, 0x009a0824, 0xf78c8f85, 0x009a1f38, 0x00010000, 0x009a1f34, 0x00010000,
+    0x009a0d34, 0x00000000, 0x00020013, 0x0000012c, 0x00050021, 0x009a065c, 0x00000022, 0x009a060c,
+    0xfd0020d0, 0x00020013, 0x0000012c, 0x00230021, 0x009a082c, 0x00050000, 0x009a0830, 0x0067a090,
+    0x009a0248, 0x14144444, 0x009a0290, 0x1e64dc50, 0x009a0294, 0x29878297, 0x009a0298, 0x88200b00,
+    0x009a029c, 0x230040aa, 0x009a02a0, 0xd5840032, 0x009a02a8, 0x0100860f, 0x009a02cc, 0x0a083900,
+    0x009a0614, 0x40044e77, 0x009a0610, 0x40044e77, 0x00100778, 0x82000444, 0x009a024c, 0x1405070e,
+    0x009a1f30, 0x002c1803, 0x009a08e0, 0x00000000, 0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0,
+    0x000d0021, 0x009a0314, 0x00000001, 0x009a0310, 0x00000001, 0x009a0210, 0x80000000, 0x009a0294,
+    0x25878297, 0x009a0910, 0xa4010000, 0x009a0914, 0xa4010000, 0x00020000, 0x00000000, 0x00020001,
+    0x00900974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f,
+    0x0007a120, 0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x0002002e, 0x000003e8, 0x00090021, 0x009a0294, 0x29878297,
+    0x009a0338, 0x00300d03, 0x009a0300, 0x00000c15, 0x009a0354, 0x00800003, 0x0002002e, 0x000003e8,
+    0x000b0021, 0x009a0340, 0x00500c80, 0x009a0348, 0x00700100, 0x009a0200, 0x828f1000, 0x009a0318,
+    0x00000001, 0x009a0200, 0x028f1000, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0978, 0x887e1e0f,
+    0x009a0910, 0xa40e0000, 0x009a0914, 0xa40e0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120,
+    0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x0002002e, 0x000003e8, 0x00070021, 0x009a0800, 0x00000004, 0x009a0910,
+    0x250c0000, 0x009a0914, 0x250c0000, 0x00030020, 0x00000000, 0x00000000, 0x00020016, 0x00000000,
+];
+
+/// Headless GTX 1070 `SEQ_1070_P0_TO_P8`: P0 -> P8 405 MHz, REFMPLL `0x132024 = 0x00043b01` (trace lines 22230557-22231078, command 113).
+///
+/// Captured script `7ed4dd49`, 263 words; without the vblank preamble, the opcode `0x34` item and the
+/// display write: 249 words.
+pub const SEQ_1070_P0_TO_P8: [u32; 249] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00070021, 0x009a0910, 0x240c0000, 0x009a0914, 0x240c0000,
+    0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310, 0x00000001, 0x0002002e,
+    0x000003e8, 0x000d0021, 0x009a0348, 0x00700000, 0x009a0200, 0x828f1000, 0x009a0314, 0x00000001,
+    0x009a0200, 0x028f1000, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e, 0x000003e8,
+    0x00350021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0xf78f8f85, 0x009a1f38,
+    0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x009a0824, 0xf78f8fe7, 0x009a0d40,
+    0x0001e000, 0x009a0824, 0x40878fe7, 0x009a0808, 0x4aa00070, 0x009a0200, 0x028f9000, 0x009a0830,
+    0x01672090, 0x009a0830, 0x00672090, 0x001373f4, 0x00001112, 0x001373f4, 0x00001110, 0x001373f4,
+    0x00001100, 0x00132000, 0x98030000, 0x00132000, 0x98030002, 0x00132020, 0x20030000, 0x00137320,
+    0x00000000, 0x00132030, 0x10000006, 0x00132034, 0x06671000, 0x00132024, 0x00043b01, 0x0013202c,
+    0x00000100, 0x00132028, 0x10080010, 0x00132020, 0x20030001, 0x00020000, 0x00020000, 0x00020001,
+    0x00137390, 0x00030015, 0x00020000, 0x0000fa00, 0x00230021, 0x0013202c, 0x00000300, 0x00132028,
+    0x10040010, 0x001373f4, 0x00011100, 0x001373f4, 0x00011110, 0x001373f0, 0x00000001, 0x001373ec,
+    0x00010000, 0x001373f4, 0x00011111, 0x001373f4, 0x00001111, 0x009a0830, 0x00272091, 0x00100750,
+    0x04000009, 0x00100750, 0x04000001, 0x009a065c, 0x00000000, 0x009a0698, 0x06060606, 0x009a069c,
+    0x06060606, 0x009a0694, 0x060c060c, 0x009a060c, 0xfd002050, 0x009a0824, 0x40848fe7, 0x00020013,
+    0x0000012c, 0x00250021, 0x009a082c, 0x00150000, 0x009a0830, 0x00271091, 0x009a0248, 0x041455a6,
+    0x009a0290, 0x0410190c, 0x009a0294, 0x24310289, 0x009a0298, 0x88050411, 0x009a029c, 0x220018ec,
+    0x009a02a0, 0xd3618032, 0x009a02a8, 0x0200860b, 0x009a02cc, 0x0a023900, 0x009a0614, 0x40033e77,
+    0x009a0610, 0x40033e77, 0x009a0808, 0x48000070, 0x00100778, 0x82000433, 0x009a024c, 0x0405070e,
+    0x009a1f30, 0x002c1603, 0x009a08e0, 0x00000000, 0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0,
+    0x000d0021, 0x009a0314, 0x00000001, 0x009a0310, 0x00000001, 0x009a0210, 0x80000000, 0x009a0338,
+    0x00300023, 0x009a0300, 0x00000125, 0x009a0354, 0x00800000, 0x0002002e, 0x000003e8, 0x000b0021,
+    0x009a0330, 0x00100030, 0x009a0340, 0x00500200, 0x009a0348, 0x00700088, 0x0000d638, 0x00003000,
+    0x0000d604, 0x00000001, 0x0002002e, 0x00004e20, 0x00070021, 0x009a0200, 0x828f9000, 0x009a0318,
+    0x00000001, 0x009a0200, 0x028f9000, 0x0002002e, 0x000003e8, 0x00090021, 0x009a0978, 0x887a3e0f,
+    0x009a0830, 0x00271091, 0x009a0910, 0x880a0000, 0x009a0914, 0x880a0000, 0x00020000, 0x00000000,
+    0x00020001, 0x00900974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00904974, 0x00030015,
+    0x0000000f, 0x0007a120, 0x00020001, 0x00908974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001,
+    0x0090c974, 0x00030015, 0x0000000f, 0x0007a120, 0x00050021, 0x009a0830, 0x01271091, 0x009a0830,
+    0x00271091, 0x00030020, 0x00000000, 0x00000000, 0x00030021, 0x009a0200, 0x028f9800, 0x00020016,
+    0x00000000,
+];
+
+/// Headless GTX 1070 `SEQ_1070_P8_SETTLE`: P8 retrain that ends the P0 -> P8 switch (trace lines 22231303-22231771, command 114).
+///
+/// Captured script `045f0810`, 179 words; without the vblank preamble, the opcode `0x34` item and the
+/// display write: 165 words.
+pub const SEQ_1070_P8_SETTLE: [u32; 165] = [
+    0x00030020, 0x00000001, 0x00000000, 0x00090021, 0x009a0200, 0x028f9000, 0x009a0910, 0x080c0000,
+    0x009a0914, 0x080c0000, 0x009a0210, 0x00000000, 0x0002002e, 0x000003e8, 0x00030021, 0x009a0310,
+    0x00000001, 0x0002002e, 0x000003e8, 0x000b0021, 0x009a0200, 0x828f9000, 0x009a0314, 0x00000001,
+    0x009a0200, 0x028f9000, 0x009a0090, 0x00000061, 0x009a0090, 0xc000007f, 0x0002002e, 0x000003e8,
+    0x00230021, 0x009a0698, 0x00000000, 0x009a069c, 0x00000000, 0x009a0824, 0x40878fe7, 0x009a1f38,
+    0x00010000, 0x009a1f34, 0x00010000, 0x009a0d34, 0x00000000, 0x009a0824, 0xc08f8fe7, 0x009a0824,
+    0x40878fe7, 0x001373f4, 0x00011111, 0x001373f4, 0x00011110, 0x001373f4, 0x00011100, 0x001373f4,
+    0x00011110, 0x001373ec, 0x00010000, 0x001373f4, 0x00011111, 0x001373f4, 0x00001111, 0x0000d630,
+    0x00006000, 0x0000d604, 0x00000001, 0x0002002e, 0x0000fa00, 0x000f0021, 0x00100750, 0x04000009,
+    0x00100750, 0x04000001, 0x009a065c, 0x00000000, 0x009a0698, 0x06060606, 0x009a069c, 0x06060606,
+    0x009a0694, 0x060c060c, 0x009a0824, 0x40848fe7, 0x00020013, 0x0000012c, 0x000d0021, 0x009a0604,
+    0x00000201, 0x009a0614, 0x30033e77, 0x009a0610, 0x30033e77, 0x00100778, 0x82000333, 0x009a08e0,
+    0x00000000, 0x009a0090, 0x4000007e, 0x0002002e, 0x000007d0, 0x00090021, 0x009a0314, 0x00000001,
+    0x009a0310, 0x00000001, 0x009a0210, 0x80000000, 0x009a0300, 0x00000125, 0x0002002e, 0x000003e8,
+    0x00070021, 0x009a0200, 0x828f9000, 0x009a0318, 0x00000001, 0x009a0200, 0x028f9000, 0x0002002e,
+    0x000003e8, 0x00090021, 0x009a0978, 0x887a3e0f, 0x009a0830, 0x00271091, 0x009a0910, 0x880a0000,
+    0x009a0914, 0x880a0000, 0x00020000, 0x00000000, 0x00020001, 0x00900974, 0x00030015, 0x0000000f,
+    0x0007a120, 0x00020001, 0x00904974, 0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x00908974,
+    0x00030015, 0x0000000f, 0x0007a120, 0x00020001, 0x0090c974, 0x00030015, 0x0000000f, 0x0007a120,
+    0x00050021, 0x009a0830, 0x01271091, 0x009a0830, 0x00271091, 0x00030020, 0x00000000, 0x00000000,
+    0x00030021, 0x009a0200, 0x028f9800, 0x00020016, 0x00000000,
+];
+
+/// P8 -> P0 on the GTX 1070, trace lines 21219840-21222719. The host steps are those of
+/// `UP_P8_TO_P0`; the two scripts are this board's.
+pub const UP_P8_TO_P0_GTX_1070: [Step; 13] = [
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE),
+    W137300,
+    Step::Seq(&SEQ_1070_P8_RETRAIN, 0x61),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_SAFE),
+    Step::Pairs(&FBPA_04XX_SAFE),
+    Step::Write(0x0013_2000, 0x9801_0000),
+    W137300,
+    Step::Seq(&SEQ_1070_P8_TO_P0, 0x62),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_P0),
+    Step::Fbpa050(true),
+];
+
+/// P0 -> P8 on the GTX 1070, trace lines 22230395-22233769: the low-speed `0x900050` field and
+/// the SAFE set, the PLL script, the SAFE set twice, the retrain script, the SAFE set, and the
+/// `0x900050` field again after the core clocks are down. The host does not write `0x132000`.
+pub const DOWN_P0_TO_P8_GTX_1070: [Step; 12] = [
+    Step::Fbpa050(false),
+    Step::Pairs(&FBPA_04XX_SAFE),
+    W137300,
+    Step::Seq(&SEQ_1070_P0_TO_P8, 0x63),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_SAFE),
+    Step::Pairs(&FBPA_04XX_SAFE),
+    W137300,
+    Step::Seq(&SEQ_1070_P8_SETTLE, 0x64),
+    Step::CheckTraining,
+    Step::Pairs(&FBPA_04XX_SAFE),
+    Step::Fbpa050(false),
+];
+
+#[cfg(test)]
+mod gtx1070_tests {
+    extern crate std;
+
+    use super::*;
+
+    const SCRIPTS: [(&str, &[u32]); 4] = [
+        ("aacc3afd", &SEQ_1070_P8_RETRAIN),
+        ("ece106e3", &SEQ_1070_P8_TO_P0),
+        ("7ed4dd49", &SEQ_1070_P0_TO_P8),
+        ("045f0810", &SEQ_1070_P8_SETTLE),
+    ];
+
+    fn items(words: &[u32]) -> std::vec::Vec<&[u32]> {
+        let mut out = std::vec::Vec::new();
+        let mut at = 0usize;
+        while at < words.len() {
+            let size = (words[at] >> 16) as usize;
+            assert!(
+                size != 0 && at + size <= words.len(),
+                "bad item at word {at}"
+            );
+            out.push(&words[at..at + size]);
+            at += size;
+        }
+        out
+    }
+
+    fn pairs(words: &[u32]) -> std::vec::Vec<(u32, u32)> {
+        items(words)
+            .into_iter()
+            .filter(|item| item[0] & 0xffff == 0x21)
+            .flat_map(|item| {
+                item[1..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| (pair[0], pair[1]))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scripts_are_headless_and_end_in_exit() {
+        for (name, script) in SCRIPTS {
+            let all = items(script);
+            assert_eq!(
+                all.last().map(|item| item[0] & 0xffff),
+                Some(0x16),
+                "{name}"
+            );
+            assert_eq!(&script[..3], &[0x0003_0020, 1, 0], "{name}");
+            assert!(
+                script.len() <= super::super::gp10x_mclk_p0::SEQ_MAX_WORDS,
+                "{name}"
+            );
+            assert!(all.iter().all(|item| item[0] & 0xffff != 0x34), "{name}");
+            assert!(
+                !script
+                    .iter()
+                    .any(|&w| (0x0061_0000..0x0064_0000).contains(&w)),
+                "{name}"
+            );
+            // No pad-calibration word: the scripts were identical in all 13 traced sessions.
+            assert!(!script.iter().any(|w| PAD_CAL_REGS.contains(w)), "{name}");
+        }
+    }
+
+    #[test]
+    fn pll_words_are_the_traced_ones() {
+        let up = pairs(&SEQ_1070_P8_TO_P0);
+        // P0: REFMPLL 0x00053401, the PLL words of the GTX 1070 Ti P0 script (4006 MHz).
+        for word in [
+            (0x0013_2024, 0x0005_3401),
+            (0x0013_2030, 0x1000_0004),
+            (0x0013_2034, 0x0938_1000),
+        ] {
+            assert!(up.contains(&word), "{word:x?}");
+            assert!(pairs(&SEQ_P8_TO_P0).contains(&word), "{word:x?}");
+        }
+        // The DRAMPLL divider is written while the PLL is disabled, between the two control writes,
+        // as in the GTX 1070 Ti script. The captured script has no such write (the divider already
+        // read 0x00010e01 in the trace); without it a divider left at 0x00010d01 gives 3718 MHz.
+        let divider = [
+            (0x0013_2000, 0x9801_0000),
+            (0x0013_2004, 0x0001_0e01),
+            (0x0013_2000, 0x9801_0001),
+        ];
+        assert!(up.windows(3).any(|window| window == divider));
+        assert!(pairs(&SEQ_P8_TO_P0)
+            .windows(3)
+            .any(|window| window == divider));
+        assert_eq!(
+            up.iter()
+                .filter(|(register, _)| *register == 0x0013_2004)
+                .count(),
+            1
+        );
+        let down = pairs(&SEQ_1070_P0_TO_P8);
+        // P8: the entry state the P8 -> P0 switch is taken from.
+        assert!(down.contains(&(0x0013_2024, P8_ENTRY_REFMPLL)));
+        for script in [&SEQ_1070_P8_RETRAIN[..], &SEQ_1070_P8_SETTLE[..]] {
+            assert!(!pairs(script)
+                .iter()
+                .any(|(register, _)| (0x0013_2000..0x0013_2040).contains(register)));
+        }
+    }
+
+    #[test]
+    fn retrain_scripts_differ_from_the_1070_ti_only_in_timing_words() {
+        let differing = |ours: &[u32]| -> std::vec::Vec<usize> {
+            assert_eq!(ours.len(), SEQ_P8_RETRAIN.len());
+            (0..ours.len())
+                .filter(|&at| ours[at] != SEQ_P8_RETRAIN[at])
+                .collect()
+        };
+        assert_eq!(differing(&SEQ_1070_P8_RETRAIN), [81]);
+        assert_eq!(
+            (SEQ_P8_RETRAIN[81], SEQ_1070_P8_RETRAIN[81]),
+            (0x0610_0610, 0x060c_060c)
+        );
+        assert_eq!(differing(&SEQ_1070_P8_SETTLE), [64, 81, 88, 90, 92, 94]);
+    }
+
+    #[test]
+    fn board_entry_and_scope() {
+        let board = board_for(PCI_ID_GTX_1070).unwrap();
+        assert_eq!((board.gddr5x, board.mclk_p0_khz), (false, MCLK_P0_KHZ));
+        // No capture of the original driver's first load after power-on on this board.
+        assert!(board.cold_up.is_none());
+        assert_eq!(board.fbpa_050_rmw(0xff10_04fd, true), 0xff10_10fd);
+        assert_eq!(board.fbpa_050_rmw(0xff10_10ec, false), 0xff10_04ec);
+        // Values read on the board with no driver bound (2026-12-22).
+        let probe = ScopeProbe {
+            boot0: 0x1340_00a1,
+            pci_id: PCI_ID_GTX_1070,
+            strap: 0x0040_0080,
+            fbp_count: 4,
+            fuse_subp0: 0,
+        };
+        assert!(gp104_gddr5_scope(&probe));
+        assert!(p8_entry_state_ok(0x9801_0002, 0x0004_3b01, 405_000));
+    }
+
+    #[test]
+    fn steps_follow_the_trace() {
+        // Up: the host writes and their order are those of the GTX 1070 Ti switch; only the scripts differ.
+        assert_eq!(UP_P8_TO_P0_GTX_1070.len(), UP_P8_TO_P0.len());
+        for (ours, ti) in UP_P8_TO_P0_GTX_1070.iter().zip(&UP_P8_TO_P0) {
+            match (ours, ti) {
+                (Step::Seq(_, _), Step::Seq(_, _)) => {}
+                _ => assert_eq!(ours, ti),
+            }
+        }
+        let seq = |steps: &[Step]| -> std::vec::Vec<(usize, u32)> {
+            steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Seq(script, note) => Some((script.len(), *note)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(seq(&UP_P8_TO_P0_GTX_1070), [(165, 0x61), (288, 0x62)]);
+        assert_eq!(seq(&DOWN_P0_TO_P8_GTX_1070), [(249, 0x63), (165, 0x64)]);
+        // Down (trace lines 22230395-22233769): no host write of the PLL control word, the card ends at the
+        // low-speed 0x900050 field.
+        assert!(!DOWN_P0_TO_P8_GTX_1070
+            .iter()
+            .any(|step| matches!(step, Step::Write(0x0013_2000, _))));
+        assert_eq!(DOWN_P0_TO_P8_GTX_1070.first(), Some(&Step::Fbpa050(false)));
+        assert_eq!(DOWN_P0_TO_P8_GTX_1070.last(), Some(&Step::Fbpa050(false)));
+        assert!(!DOWN_P0_TO_P8_GTX_1070
+            .iter()
+            .any(|step| matches!(step, Step::Fbpa050(true) | Step::SeqPad(..))));
+    }
+
+    /// The tables against the scripts captured on the board. `GTX1070_SEQ_DIR` holds
+    /// `seq_script_<sha8>.bin` as the original driver wrote them (session 12 of the trace).
+    #[test]
+    #[ignore = "requires the SEQ scripts captured on a GTX 1070 (10de:1b81) in GTX1070_SEQ_DIR"]
+    fn scripts_equal_the_captured_ones() {
+        let dir = std::path::PathBuf::from(std::env::var_os("GTX1070_SEQ_DIR").unwrap());
+        for (name, table) in SCRIPTS {
+            let raw = std::fs::read(dir.join(std::format!("seq_script_{name}.bin"))).unwrap();
+            let words: std::vec::Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| u32::from_le_bytes(*bytes))
+                .collect();
+            // The module's headless rule: nothing before FB_STOP(1), no opcode 0x34, no display write.
+            let all = items(&words);
+            let start = all
+                .iter()
+                .position(|item| item[0] & 0xffff == 0x20 && item[1] == 1)
+                .unwrap();
+            let mut headless = std::vec::Vec::new();
+            for item in &all[start..] {
+                match item[0] & 0xffff {
+                    0x34 => {}
+                    0x21 => {
+                        let kept: std::vec::Vec<u32> = item[1..]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .filter(|pair| !(0x0061_0000..0x0064_0000).contains(&pair[0]))
+                            .flatten()
+                            .copied()
+                            .collect();
+                        if !kept.is_empty() {
+                            headless.push(((kept.len() as u32 + 1) << 16) | 0x21);
+                            headless.extend(kept);
+                        }
+                    }
+                    _ => headless.extend_from_slice(item),
+                }
+            }
+            if name == "ece106e3" {
+                // The one departure from the capture: the DRAMPLL divider write (see
+                // `pll_words_are_the_traced_ones`), a pair added to the item that holds the two
+                // PLL control writes.
+                let at = headless
+                    .windows(4)
+                    .position(|w| w == [0x0013_2000, 0x9801_0000, 0x0013_2000, 0x9801_0001])
+                    .unwrap();
+                let mut header = at;
+                while headless[header] & 0xffff != 0x21
+                    || (headless[header] >> 16) as usize <= at - header
+                {
+                    header -= 1;
+                }
+                headless[header] += 2 << 16;
+                headless.splice(at + 2..at + 2, [0x0013_2004, 0x0001_0e01]);
+            }
+            assert_eq!(headless, table, "{name}");
+        }
     }
 }

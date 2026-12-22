@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_gpc_absent, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -66,19 +66,36 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> R
         }
         Ok(value)
     };
+    // On the GP102 board path a GPC of the die can be absent (GTX 1070: the first of four). Its
+    // FLL registers answer "no such GPC"; its pair stays zero, so the later verification compares
+    // zero with zero. XBAR, SYS and the VID registers must always answer.
+    let absent = |guard: &mut LockedGpuRegisters, base| -> Result<bool, NvStatus> {
+        Ok(gp102 && gp10x_gpc_absent::pri_no_such_gpc(guard.read(base).map_err(|_| IO_ERROR)?))
+    };
     let mut state = [0; 18];
+    let mut gpc_present = 0usize;
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
+    for (index, (pair, base)) in state[2..].chunks_exact_mut(2).zip(FLL_BASES).enumerate() {
+        // FLL_BASES[0] and [1] are GPC controllers 3 and 4; [2] and [3] are XBAR and SYS.
+        if index < 2 {
+            if absent(guard, base)? { continue; }
+            gpc_present += 1;
+        }
         pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
         pair[1] = read(guard, base + 0x58)?;
     }
     if gp102 {
         let gpcs = nv_rs_core::gpu::gp107_clock_fll::gpc_fll_count(read(guard, 0)?);
         for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..gpcs]) {
+            if absent(guard, base)? { continue; }
+            gpc_present += 1;
             pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
             pair[1] = read(guard, base + 0x58)?;
         }
+    }
+    if gpc_present == 0 {
+        return Err(IO_ERROR);
     }
     Ok(ClockState { words: state, gp102 })
 }
@@ -445,11 +462,31 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
     },
 ];
 
+/// Last failed step of the board-group builders: step number in the upper half, NvStatus in the
+/// lower half; 0 = none. Diagnostic only (note 0x4c47_0d12).
+static CLOCK_PREP_STAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn clock_prep_stage_reset() {
+    CLOCK_PREP_STAGE.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn clock_prep_stage() -> u32 {
+    CLOCK_PREP_STAGE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `errno` that also records which builder step failed: 1 PROM image, 2 voltage groups,
+/// 3 clock domains, 4 clock programs, 5..8 VFE (table, check, variables, equations),
+/// 9..11 thermal (table, devices, channels), 0x11..0x16 clock group classes 1..6.
+fn staged(step: u32, status: NvStatus) -> i32 {
+    CLOCK_PREP_STAGE.store((step << 16) | (status.0 & 0xffff), core::sync::atomic::Ordering::Relaxed);
+    errno(status)
+}
+
 impl BoardGroups {
-    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, boost3_delta_khz: i32) -> Result<Self, i32> {
+    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, boost3_delta_khz: i32, absent_gpc: u32) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz)?, rom: image };
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(|status| staged(2, status))?;
+        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz, absent_gpc)?, rom: image };
         Ok(Self { voltage, clock, gp102 })
     }
 
@@ -486,7 +523,7 @@ impl BoardGroups {
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, 0, 0)?,
                 rom: image,
             };
             Ok(Self { voltage, clock, gp102 })
@@ -508,7 +545,7 @@ impl BoardGroups {
         }
         let mut assembled = ImageBuffer::allocate(PROM_BYTES)?;
         let len = gp107_voltage::assemble_prom_image(raw.bytes(), assembled.bytes_mut())
-            .map_err(errno)?;
+            .map_err(|status| staged(1, status))?;
         drop(raw);
         let mut image = ImageBuffer::allocate(len)?;
         for (dst, &src) in image.bytes_mut().iter_mut().zip(&assembled.bytes()[..len]) {
@@ -526,15 +563,25 @@ impl BoardGroups {
         } else {
             0
         };
-        Self::from_image(image, fuses, true, boost3_delta_khz)
+        // GPC FLL controllers that are not on the die (bit = controller id). The VBIOS tables
+        // still list them; the groups sent to the PMU must not (`gp10x_gpc_absent`).
+        let boot0 = guard.read(0x0000_0000)?;
+        let mut absent_gpc = 0u32;
+        for &(_, id, base) in &FLL_CONTROLLERS[..gp107_clock_fll::gpc_fll_count(boot0)] {
+            if gp10x_gpc_absent::pri_no_such_gpc(guard.read(base)?) {
+                absent_gpc |= 1 << id;
+            }
+        }
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0d13, absent_gpc) };
+        Self::from_image(image, fuses, true, boost3_delta_khz, absent_gpc)
     }
 
     #[inline(never)]
     fn make_clock_groups(
-        rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32,
+        rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32, absent_gpc: u32,
     ) -> Result<ImageBuffer, i32> {
-        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
-        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
+        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(|status| staged(3, status))?;
+        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(|status| staged(4, status))?;
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
         let thermal_bytes = THERMAL_GROUPS.iter().map(|group| group.bytes).sum();
         let clock_bytes: usize = CLOCK_GROUPS.iter().map(|group| group.bytes).sum();
@@ -549,13 +596,28 @@ impl BoardGroups {
             match group.class {
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
-                3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 => gp107_clock_fll::serialize_group(rom, &domains, payload),
+                3 => gp107_clock_vin::serialize_group(rom, fuses, payload).and_then(|()| {
+                    for id in 0..32u8 {
+                        if absent_gpc & (1 << id) != 0 { gp10x_gpc_absent::drop_vin_sensor(payload, id)?; }
+                    }
+                    Ok(())
+                }),
+                4 => gp107_clock_fll::serialize_group(rom, &domains, payload).and_then(|()| {
+                    for id in 0..32u8 {
+                        if absent_gpc & (1 << id) != 0 { gp10x_gpc_absent::drop_fll_controller(payload, id)?; }
+                    }
+                    Ok(())
+                }),
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
-                6 => gp107_clock_control::serialize_group(rom, &domains, payload),
+                6 => gp107_clock_control::serialize_group(rom, &domains, payload).and_then(|()| {
+                    for id in 0..32u8 {
+                        if absent_gpc & (1 << id) != 0 { gp10x_gpc_absent::drop_frequency_controller(payload, id)?; }
+                    }
+                    Ok(())
+                }),
                 _ => Err(INVALID_STATE),
             }
-            .map_err(errno)?;
+            .map_err(|status| staged(0x10 + u32::from(group.class), status))?;
         }
         Ok(groups)
     }
@@ -566,19 +628,19 @@ impl BoardGroups {
         programs: &gp107_clock_programs::ClockPrograms<'_>,
         groups: &mut [u8],
     ) -> Result<(), i32> {
-        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(errno)?;
-        programs.validate_vfe(&vfe).map_err(errno)?;
+        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(|status| staged(5, status))?;
+        programs.validate_vfe(&vfe).map_err(|status| staged(6, status))?;
         let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
-        vfe.serialize_variables(variables).map_err(errno)?;
-        vfe.serialize_equations(equations).map_err(errno)
+        vfe.serialize_variables(variables).map_err(|status| staged(7, status))?;
+        vfe.serialize_equations(equations).map_err(|status| staged(8, status))
     }
 
     #[inline(never)]
     fn make_thermal_groups(rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
-        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(errno)?;
+        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(|status| staged(9, status))?;
         let (devices, channels) = groups.split_at_mut(gp107_clock_thermal::DEVICE_GROUP_BYTES);
-        thermal.serialize_devices(devices).map_err(errno)?;
-        thermal.serialize_channels(channels).map_err(errno)
+        thermal.serialize_devices(devices).map_err(|status| staged(10, status))?;
+        thermal.serialize_channels(channels).map_err(|status| staged(11, status))
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
@@ -926,6 +988,16 @@ impl BoardGroups {
             0
         };
         let gp104 = gp102 && nv_rs_core::gpu::gp107_clock_fll::gpc_fll_count(boot0) == 4;
+        // GPC controllers on the die: all four, or fewer on a board with a GPC absent.
+        let mut gpc_present = 0usize;
+        if gp104 {
+            for &(_, _, base) in &FLL_CONTROLLERS[..4] {
+                let control = io.aperture.guard.read(base).map_err(|_| IO_ERROR)?;
+                if !gp10x_gpc_absent::pri_no_such_gpc(control) {
+                    gpc_present += 1;
+                }
+            }
+        }
         let mut gpc_khz = None;
         let mut gpc_read = 0usize;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
@@ -942,8 +1014,8 @@ impl BoardGroups {
             gpc_khz = Some(khz);
             gpc_read += 1;
         }
-        // Every GP104 GPC controller must be confirmed, not just the rows the table lists.
-        if gp104 && !nv_rs_core::gpu::gp107_clock_fll::gpc_readback_complete(boot0, gpc_read) {
+        // Every GP104 GPC controller on the die must be confirmed, not just the rows the table lists.
+        if gp104 && !gp10x_gpc_absent::gpc_readback_complete(gpc_present, gpc_read) {
             return Err(INVALID_STATE);
         }
         let gpc_khz = gpc_khz.ok_or(INVALID_STATE)?;

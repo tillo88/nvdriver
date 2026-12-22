@@ -1973,10 +1973,10 @@ pub(crate) unsafe fn activate_runtime(
 }
 
 /// Boards whose live NAFLL clocks hwmon samples: the GP102 GTX 1080 Ti and the GP104
-/// GTX 1070 Ti (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
+/// GTX 1070 Ti, GTX 1080 and GTX 1070 (PMC_BOOT_0 architecture/implementation 0x132 / 0x134).
 #[cfg(not(nv_rs_edu_guest))]
 fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
-    matches!(((boot0 >> 20) & 0x1ff, pci_device_id), (0x132, 0x1b06_10de) | (0x134, 0x1b82_10de) | (0x134, 0x1b80_10de))
+    matches!(((boot0 >> 20) & 0x1ff, pci_device_id), (0x132, 0x1b06_10de) | (0x134, 0x1b82_10de) | (0x134, 0x1b80_10de) | (0x134, 0x1b81_10de))
 }
 
 /// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
@@ -2187,7 +2187,7 @@ pub(crate) unsafe fn update_live_telemetry(
             } else if boot_id.boot0_arch == 0x130
                 && ((boot_id.boot0_impl == 0x2 && f.pci_device_id == 0x1b06_10de)
                     || (boot_id.boot0_impl == 0x4
-                        && matches!(f.pci_device_id, 0x1b82_10de | 0x1b80_10de)))
+                        && matches!(f.pci_device_id, 0x1b82_10de | 0x1b80_10de | 0x1b81_10de)))
                 && crate::adapter_start::effective_gp10x_mclk_p0(pci) != 0
             {
                 // GP102/GP104 REFMPLL/DRAMPLL decode (same registers in both traces), sampled

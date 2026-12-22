@@ -2087,6 +2087,11 @@ impl From<i32> for Gp107ClockRunError {
     }
 }
 
+/// Failed step and status of the last board-group build (diagnostic note 0x4c47_0d12).
+pub(crate) fn clock_prep_stage() -> u32 {
+    pmu::clock_prep_stage()
+}
+
 pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 
 /// Load clock inputs in sleepable context. The board image comes from ACPI
@@ -2102,10 +2107,12 @@ pub(crate) fn prepare_runtime_clock(
     // GP104 (GTX 1070 Ti only) runs the GP102 board path: six VIN fuse words, PROM
     // fallback, GP102 FLL restore and MCLK hooks. Its GPC FLL count is read from PMC_BOOT_0.
     let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
-    // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author) and GTX 1080 (10de:1b80).
+    // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author), GTX 1080 (10de:1b80) and
+    // GTX 1070 (10de:1b81, VBIOS 86.04.26.00.89: boost rows 3012 / 3364 MHz, pstate GPC bounds
+    // 278..3822 MHz; the original driver reaches 3870 MHz on this board under load).
     let board_ids: &[u32] = match chip {
         ChipId::Gp102 => &[0x1b06_10de],
-        ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de],
+        ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de, 0x1b81_10de],
         _ => &[],
     };
     if !board_ids.is_empty() {
@@ -2113,6 +2120,12 @@ pub(crate) fn prepare_runtime_clock(
         if !board_ids.contains(&id) { return Err(-95); }
     }
     let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
+    // Which step of the clock preparation refuses a board: 0d10 = VIN fuse revision word,
+    // 0d11 = ACPI _ROM error (the PROM path follows), 0d12 = failed step and status of the
+    // board-group builders (`pmu::clock_prep_stage`, noted with 01b5 by the caller).
+    // 0d13 = GPC FLL controllers that are not on the die (bit = controller id), from the PROM path.
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0d10, fuses.revision) };
+    pmu::clock_prep_stage_reset();
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
@@ -2123,7 +2136,8 @@ pub(crate) fn prepare_runtime_clock(
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
     let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
         Ok(board) => board,
-        Err(_) if gp102 => {
+        Err(acpi_error) if gp102 => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0d11, acpi_error as u32) };
             let mut guard = unsafe { lease.lock_register_io()? };
             pmu::BoardGroups::from_prom(&mut guard, &fuses)?
         }

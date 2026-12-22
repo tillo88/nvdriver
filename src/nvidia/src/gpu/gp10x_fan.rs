@@ -140,8 +140,10 @@ pub struct FanTables {
     policy: PolicyEntry,
 }
 
+/// GTX 1080 Ti, and the GP104 GTX 1070 (`10de:1b81`): on that board the two groups built from the
+/// VBIOS are byte-identical to the ones in the PMU surface under the original driver.
 pub fn is_supported_device(pci_id: u32) -> bool {
-    pci_id == PCI_ID_GTX_1080_TI
+    pci_id == PCI_ID_GTX_1080_TI || pci_id == 0x1b81_10de
 }
 
 pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
@@ -263,6 +265,11 @@ impl FanTables {
         if !is_supported_device(pci_id) {
             return Err(FanRefusal::UnsupportedDevice);
         }
+        Self::from_rom_registers(rom, pwm_cfg0, therm_ref)
+    }
+
+    /// The tables of a board whose device id the caller has already admitted.
+    fn from_rom_registers(rom: &[u8], pwm_cfg0: u32, therm_ref: u32) -> Result<Self, FanRefusal> {
         if !registers_match(pwm_cfg0, therm_ref) {
             return Err(FanRefusal::RegisterMismatch);
         }
@@ -997,5 +1004,79 @@ mod tests {
         assert_eq!(FanPmuMode::from_param(2), FanPmuMode::DryRun);
         assert_eq!(FanPmuMode::from_param(3), FanPmuMode::Off);
         assert_eq!(FanPmuMode::from_param(u32::MAX), FanPmuMode::Off);
+    }
+}
+
+#[cfg(test)]
+mod gtx1070_fixture {
+    extern crate std;
+
+    use super::*;
+
+    /// The GTX 1070 takes the PMU fan path: its registers are the expected ones and the groups built
+    /// from its VBIOS are the original driver's (`gtx1070_fan_groups_against_the_stock_surface`).
+    #[test]
+    fn gtx1070_is_a_fan_board() {
+        assert!(is_supported_device(0x1b81_10de));
+        assert!(is_supported_device(PCI_ID_GTX_1080_TI));
+        // Values read on the board with no driver bound.
+        assert!(registers_match(0x1900_03e8, 0x60));
+        // Its GP104 siblings have no captured fan groups to compare with.
+        assert!(!is_supported_device(0x1b82_10de));
+        assert!(!is_supported_device(0x1b80_10de));
+    }
+
+    /// The cooler and policy groups
+    /// built from the GTX 1070 VBIOS against the groups in the PMU surface of the same board under
+    /// the original driver (automatic fan). `GTX1070_BOARD_ROM`: raw PROM image.
+    /// `GTX1070_SURFACE`: read-only copy of the PMU surface (2026-12-14).
+    #[test]
+    #[ignore = "requires a GTX 1070 (10de:1b81) PROM image and a copy of its PMU surface under the original driver"]
+    fn gtx1070_fan_groups_against_the_stock_surface() {
+        let raw = std::fs::read(std::env::var_os("GTX1070_BOARD_ROM").unwrap()).unwrap();
+        let surface = std::fs::read(std::env::var_os("GTX1070_SURFACE").unwrap()).unwrap();
+        let mut assembled = std::vec![0u8; raw.len()];
+        let len = crate::gpu::gp107_voltage::assemble_prom_image(&raw, &mut assembled).unwrap();
+        // Registers read on the board with no driver bound (2026-12-22): 0x10eb10, 0x204b0.
+        let tables = match FanTables::from_rom_registers(&assembled[..len], 0x1900_03e8, 0x60) {
+            Ok(tables) => tables,
+            Err(reason) => panic!("fan tables refused: {}", reason as u32),
+        };
+        let mut cooler = std::vec![0u8; COOLER_GROUP_BYTES];
+        let mut policy = std::vec![0u8; POLICY_GROUP_BYTES];
+        tables.serialize_cooler(&mut cooler).unwrap();
+        tables.serialize_policy(&mut policy).unwrap();
+        let mut total = 0usize;
+        for (name, built, offset) in [
+            (
+                "cooler (class 0x16)",
+                &cooler,
+                COOLER_SURFACE_OFFSET as usize,
+            ),
+            (
+                "policy (class 0x17)",
+                &policy,
+                POLICY_SURFACE_OFFSET as usize,
+            ),
+        ] {
+            let stock = &surface[offset..offset + built.len()];
+            let differing: std::vec::Vec<usize> = (0..built.len())
+                .filter(|&at| built[at] != stock[at])
+                .collect();
+            total += differing.len();
+            std::eprintln!(
+                "FAN {name}: {} bytes, {} differ",
+                built.len(),
+                differing.len()
+            );
+            for &at in differing.iter().take(40) {
+                std::eprintln!(
+                    "FAN   +{at:#06x}: built {:02x} stock {:02x}",
+                    built[at],
+                    stock[at]
+                );
+            }
+        }
+        assert_eq!(total, 0, "fan groups differ from the original driver's");
     }
 }
