@@ -158,6 +158,48 @@ fn point_at_or_above(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
+fn highest_point_at_or_below(
+    domains: &ClockDomains<'_>,
+    programs: &ClockPrograms<'_>,
+    status: &[u8],
+    domain_index: u8,
+    max_mhz: u16,
+    max_uv: u32,
+) -> Result<(u8, VfPair), NvStatus> {
+    let (first, last) = domains
+        .domains()
+        .find(|domain| domain.index == domain_index)
+        .and_then(|domain| domain.program_range)
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
+    let mut chosen = None;
+    programs.visit_vf_programs(domains, LUT_POINTS, |program| {
+        if !(first..=last).contains(&program.program_index) {
+            return Ok(());
+        }
+        for index in program.first..=program.last {
+            let point = evaluated_point(status, usize::from(index))?;
+            if point.frequency_mhz <= max_mhz
+                && point.voltage_uv <= max_uv
+                && chosen.is_none_or(|(_, old): (u8, VfPair)| {
+                    (point.frequency_mhz > old.frequency_mhz)
+                        || (point.frequency_mhz == old.frequency_mhz
+                            && point.voltage_uv < old.voltage_uv)
+                })
+            {
+                chosen = Some((program.program_index, point));
+            }
+        }
+        Ok(())
+    })?;
+    chosen.ok_or(NvStatus::NOT_SUPPORTED)
+}
+
+fn rom_pci_device_id(rom: &[u8]) -> Option<u16> {
+    let pcir = usize::from(u16::from_le_bytes(rom.get(0x18..0x1a)?.try_into().ok()?));
+    let header = rom.get(pcir..pcir.checked_add(8)?)?;
+    (header.get(..4)? == b"PCIR").then(|| u16::from_le_bytes([header[6], header[7]]))
+}
+
 pub(crate) fn slave_frequency(
     fll: &[u8],
     mask: u32,
@@ -183,32 +225,96 @@ pub fn boost_operating_point(
     fll: &[u8],
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
+    boost_operating_point_formode(rom, fll, status, false)
+}
+
+/// P106-090 has two usable upper points: the VBIOS boost row (~1354 MHz) is
+/// the Boost 3.0 rated point, while the highest point within P0 max and
+/// <= 1.06875 V (~1885 MHz) is the static GPU Boost target. When the Boost 3.0
+/// governor is enabled, start from the VBIOS boost row so its ladder can step
+/// up to the top point; otherwise keep the static highest-point behavior.
+pub fn boost_operating_point_formode(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    boost3_ladder: bool,
+) -> Result<OperatingPoint, NvStatus> {
+    let mut stage = 0;
+    boost_operating_point_inner(rom, fll, status, boost3_ladder, &mut stage)
+}
+
+/// Diagnostic twin of `boost_operating_point_formode`: on failure `stage` names the
+/// step that returned NOT_SUPPORTED (1 boost row, 2 active state, 3 GPC point,
+/// 4 GPC range, 5 memory point, 6 video point, 7 slave master, 8 slave ratio,
+/// 9 slave frequency).
+pub fn boost_operating_point_formode_diag(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    boost3_ladder: bool,
+    stage: &mut u32,
+) -> Result<OperatingPoint, NvStatus> {
+    boost_operating_point_inner(rom, fll, status, boost3_ladder, stage)
+}
+
+fn boost_operating_point_inner(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    boost3_ladder: bool,
+    stage: &mut u32,
+) -> Result<OperatingPoint, NvStatus> {
+    *stage = 1;
     let pstates = ClockPstates::from_rom(rom)?;
     let boost = pstates
         .turbo_boost_clock(0)
         .or_else(|| pstates.boost_clock(0))
         .ok_or(NvStatus::NOT_SUPPORTED)?;
+    *stage = 2;
     let active = pstates
         .state_by_id(boost.pstate_id)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
+    *stage = 3;
     let domains = ClockDomains::from_rom(rom)?;
     let programs = ClockPrograms::from_rom(rom)?;
     let gpc = active.clocks[usize::from(GPC_DOMAIN)];
-    let requested_mhz = u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
-    if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
-        return Err(NvStatus::NOT_SUPPORTED);
-    }
-    let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
+    // P106-090 (10de:1c09) exposes GPU Boost headroom above the recorded
+    // boost index: stock reaches ~1885 MHz (raw FLL units 3770) while the
+    // VBIOS boost row is only 2708 (1354 MHz). Target the highest VBIOS V/F
+    // point within the P0 maximum instead of the lower base-boost entry.
+    let gpc_point = if rom_pci_device_id(rom) == Some(0x1c09) && !boost3_ladder {
+        highest_point_at_or_below(
+            &domains,
+            &programs,
+            status,
+            GPC_DOMAIN,
+            gpc.max_mhz,
+            1_068_750,
+        )?
+    } else {
+        *stage = 4;
+        let requested_mhz =
+            u16::try_from(boost.frequency_mhz).map_err(|_| NvStatus::NOT_SUPPORTED)?;
+        if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        *stage = 3;
+        point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?
+    };
     if gpc_point.1.frequency_mhz > gpc.max_mhz {
+        *stage = 4;
         return Err(NvStatus::NOT_SUPPORTED);
     }
     // The logic-rail floor also covers the independent video and memory
     // clock programs in NVIDIA's GP107 active descriptor.
     let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
     let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
+    *stage = 5;
     let memory_point = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;
+    *stage = 6;
     let video_point = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
-    let slave = |domain, mask| {
+    let slave = |domain, mask, stage: &mut u32| {
+        *stage = 7;
         let master_index = domains
             .domains()
             .find(|entry| entry.index == domain)
@@ -220,9 +326,11 @@ pub fn boost_operating_point(
             VIDEO_DOMAIN => video_point,
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
+        *stage = 8;
         let ratio = programs
             .slave_ratio(master, domain)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
+        *stage = 9;
         slave_frequency(
             fll,
             mask,
@@ -233,8 +341,8 @@ pub fn boost_operating_point(
     };
     let clocks = FllClocks {
         gpc_khz: u32::from(gpc_point.1.frequency_mhz) * 1000,
-        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK)?,
-        sys_khz: slave(SYS_DOMAIN, SYS2CLK)?,
+        xbar_khz: slave(XBAR_DOMAIN, XBAR2CLK, stage)?,
+        sys_khz: slave(SYS_DOMAIN, SYS2CLK, stage)?,
     };
     let minimum_uv = memory_point.1.voltage_uv.max(video_point.1.voltage_uv);
     let rail = LogicRail {

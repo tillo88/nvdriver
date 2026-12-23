@@ -47,12 +47,23 @@ pub fn fll_request_matches(expected: u32, actual: u32) -> bool {
         && matches!(actual_mode, 1 | 3)
 }
 
-pub fn clock_state_matches(expected: &[u32; 18], observed: &[u32; 18], gp102: bool) -> bool {
+pub fn clock_state_matches(
+    expected: &[u32; 18],
+    observed: &[u32; 18],
+    gp102: bool,
+    gp106: bool,
+) -> bool {
     if observed[0] != expected[0] || observed[1] != expected[1] {
         return false;
     }
     let required = if gp102 { 1 } else { FLL_LOCK_ENABLED };
-    let pairs = if gp102 { 8 } else { 4 };
+    let pairs = if gp102 {
+        8
+    } else if gp106 {
+        3
+    } else {
+        4
+    };
     for index in 0..pairs {
         let ctrl_index = 2 + index * 2;
         let expected_ctrl = expected[ctrl_index];
@@ -161,6 +172,29 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_inner(rom, domains, out, None)
+}
+
+/// P106-090 (GP106, 5 SM) exposes a single GPC FLL controller, and which one it is
+/// depends on the part: some cards read controller 3, others controller 4. The VBIOS
+/// table still lists both; drop the row of the absent controller (`controller` is the
+/// one probed on this card) and re-master the remaining controllers so the PMU group
+/// matches the silicon.
+pub fn serialize_group_gp106(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    out: &mut [u8],
+    controller: u8,
+) -> Result<(), NvStatus> {
+    serialize_group_inner(rom, domains, out, Some(controller))
+}
+
+fn serialize_group_inner(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    out: &mut [u8],
+    single_gpc: Option<u8>,
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -183,7 +217,8 @@ pub fn serialize_group(
     let mut controller_ids = 0u32;
     let mut domain_master = [u8::MAX; 32];
     let mut broadcast = [0u32; 32];
-    for (index, record) in records.chunks_exact(stride).enumerate() {
+    let mut next_index = 0usize;
+    for record in records.chunks_exact(stride) {
         if record[0] == 0 {
             continue;
         }
@@ -205,6 +240,13 @@ pub fn serialize_group(
         if !matches!(domain_index, 0 | 1 | 3) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        // Only the GPC domain (index 0) has the single-GPC controller choice; the
+        // XBAR (controller 2) and SYS (controller 0) rows always stay.
+        if single_gpc.is_some_and(|controller| domain_index == 0 && record[2] != controller) {
+            continue;
+        }
+        let index = next_index;
+        next_index += 1;
         let domain = domains
             .domains()
             .find(|d| d.index == domain_index)
@@ -411,6 +453,42 @@ mod tests {
     }
 
     #[test]
+    fn gp106_single_gpc_controller_choice_keeps_xbar_and_sys_rows() {
+        // GPC controller 3, GPC controller 4, XBAR (domain 1, controller 2) and
+        // SYS (domain 3, controller 0). Only the GPC row follows the single-GPC choice.
+        let header = [0x10, 0x06, 0x0f, 0x04, 0x00, 0x00];
+        let gpc3 = fll_entry([0xf0, 0x00]);
+        let mut gpc4 = fll_entry([0xf0, 0x00]);
+        gpc4[2] = 4;
+        let mut xbar = fll_entry([0xf0, 0x00]);
+        xbar[1] = 1;
+        xbar[2] = 2;
+        let mut sys = fll_entry([0xf0, 0x00]);
+        sys[1] = 3;
+        sys[2] = 0;
+        let rom = make_fll_rom(header, &[gpc3, gpc4, xbar, sys]);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let ids = |out: &[u8; GROUP_BYTES]| -> std::vec::Vec<u8> {
+            (0..4)
+                .map(|slot| {
+                    let row = &out[HEADER_BYTES + slot * RECORD_BYTES..];
+                    if row[0] == 1 {
+                        row[4]
+                    } else {
+                        0
+                    }
+                })
+                .collect()
+        };
+        let mut with4 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut with4, 4), Ok(()));
+        assert_eq!(ids(&with4), std::vec![4, 2, 0, 0]);
+        let mut with3 = [0u8; GROUP_BYTES];
+        assert_eq!(serialize_group_gp106(&rom, &domains, &mut with3, 3), Ok(()));
+        assert_eq!(ids(&with3), std::vec![3, 2, 0, 0]);
+    }
+
+    #[test]
     fn fll_params_zero_mdiv_is_rejected_with_any_high_byte() {
         let header = [0x10, 0x06, 0x0f, 0x01, 0x00, 0x00];
         for high in [0x00, 0xff] {
@@ -504,22 +582,22 @@ mod tests {
         for i in 0..8 {
             restored[2 + i * 2 + 1] = 0x1020_0305;
         }
-        assert!(clock_state_matches(&baseline, &restored, true));
+        assert!(clock_state_matches(&baseline, &restored, true, false));
 
         // Any single GP102 FLL left at a higher ndiv (including GPC5 at index 7) must fail.
         let mut left_boosted = restored;
         left_boosted[2 + 7 * 2 + 1] = 0x1020_07d5;
-        assert!(!clock_state_matches(&baseline, &left_boosted, true));
+        assert!(!clock_state_matches(&baseline, &left_boosted, true, false));
 
         // VID period or duty mismatch must fail.
         let mut bad_vid = restored;
         bad_vid[1] = 0x0000_0041;
-        assert!(!clock_state_matches(&baseline, &bad_vid, true));
+        assert!(!clock_state_matches(&baseline, &bad_vid, true, false));
 
         // Control register mismatch must fail.
         let mut bad_ctrl = restored;
         bad_ctrl[2] = 0x0000_0000;
-        assert!(!clock_state_matches(&baseline, &bad_ctrl, true));
+        assert!(!clock_state_matches(&baseline, &bad_ctrl, true, false));
 
         // GP107 requires FLL_LOCK_ENABLED (0x0001_0001) to treat a controller as active.
         let mut gp107_base = [0u32; 18];
@@ -533,7 +611,12 @@ mod tests {
         for i in 0..4 {
             gp107_restored[2 + i * 2 + 1] = 0x1020_0305;
         }
-        assert!(clock_state_matches(&gp107_base, &gp107_restored, false));
+        assert!(clock_state_matches(
+            &gp107_base,
+            &gp107_restored,
+            false,
+            false
+        ));
 
         // On GP107, if lock bit is absent at baseline, raw request must match verbatim.
         let mut gp107_unlocked = gp107_base;
@@ -543,12 +626,18 @@ mod tests {
         assert!(!clock_state_matches(
             &gp107_unlocked,
             &gp107_unlocked_restored,
+            false,
             false
         ));
 
         // On GP107, losing lock bit at teardown fails even when ndiv matches.
         let mut gp107_lost_lock = gp107_restored;
         gp107_lost_lock[2] = 0x0000_0001;
-        assert!(!clock_state_matches(&gp107_base, &gp107_lost_lock, false));
+        assert!(!clock_state_matches(
+            &gp107_base,
+            &gp107_lost_lock,
+            false,
+            false
+        ));
     }
 }
