@@ -229,6 +229,11 @@ MODULE_PARM_DESC(max_alloc_mb,
 #define NV0073_CMD_DFP_ASSIGN_SOR             0x00731152U
 #define NV0073_CMD_DP_CTRL                    0x00731343U
 
+/* BAR1 identity map built by bind_pascal_userd_bar1(): VA 0..2 MiB and
+ * 4..256 MiB (the USERD pool sits at 2..4 MiB). A buffer whose end is above
+ * this must not use a bar1_phys address; the first CPU write would fault. */
+#define NV_RS_KMS_BAR1_IDENTITY_BYTES (256ULL << 20)
+
 /* NV0073_CTRL_SPECIFIC_GET_CONNECTOR_DATA type encodings. */
 #define NV0073_CONN_TYPE_VGA      0x00U
 #define NV0073_CONN_TYPE_DVI_I    0x30U
@@ -1352,6 +1357,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			memcpy(&vram_off, mp + 0x50, 8);
 			if (vram_size < aligned_size)
 				vram_size = aligned_size;
+			if (vram_off + vram_size > NV_RS_KMS_BAR1_IDENTITY_BYTES) {
+				/* Above the BAR1 identity map: give it back and use a path below. */
+				kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
+				goto rm_path_fallthrough;
+			}
 			entry->mem.handle_id = hid;
 			entry->mem.size = vram_size;
 			entry->mem.page_count = (u32)(vram_size >> PAGE_SHIFT);
@@ -1399,6 +1409,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
+rm_path_fallthrough:
 	if (dev->rm_open && dev->caps.bar1_phys != 0 && !(flags & 1U)) {
 		struct nv_rs_modeset_vram_alloc va;
 
@@ -1406,6 +1417,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 					     1U | (block_linear ? 2U : 0U),
 					     &va) == 0 && va.size >= aligned_size) {
+			if (va.vram_offset + va.size > NV_RS_KMS_BAR1_IDENTITY_BYTES) {
+				nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+				goto vram_path_fallthrough;
+			}
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
 
 			entry->mem.handle_id = hid;
@@ -1462,6 +1477,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
+vram_path_fallthrough:
 	entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
 	if (!entry->mem.pages) {
 		kfree(entry);

@@ -3891,7 +3891,7 @@ impl LiveEngine {
         {
             return Err(-22);
         }
-        const IDENTITY_PT_PAGES: usize = 127;
+        const IDENTITY_PT_PAGES: usize = 7;
         let table = self
             .alloc_vram(
                 Span::TABLE_BYTES + Span::PAGE + (IDENTITY_PT_PAGES as u64) * Span::PAGE,
@@ -3934,7 +3934,7 @@ impl LiveEngine {
                 encode_pde_multi, encode_pte, Aperture, PdeMultiParams, PteParams,
             };
             let mut pt = table + Span::TABLE_BYTES + Span::PAGE;
-            for idx in 0u32..128 {
+            for idx in 0u32..8 {
                 if idx == 1 {
                     continue; // index 1 is the USERD pool window
                 }
@@ -3969,7 +3969,7 @@ impl LiveEngine {
         }
         self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
         self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
-        let limit = (Span::VA + bytes).max(256 * 1024 * 1024) - 1;
+        let limit = (Span::VA + bytes).max(16 * 1024 * 1024) - 1;
         self.pramin_write64(instance + 0x208, limit);
         let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
         for (off, value) in samples {
