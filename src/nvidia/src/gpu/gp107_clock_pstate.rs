@@ -222,6 +222,36 @@ mod tests {
 
     use super::*;
 
+    /// GTX 1070 (GP104, `10de:1b81`, VBIOS 86.04.26.00.89, raw PROM bytes in `GTX1070_BOARD_ROM`).
+    ///
+    /// The base-clock table has the 16-byte GP102 header with two rows in use: boost 3012 MHz (the board's
+    /// base clock, 1506 MHz at the core) and factory boost 3364 MHz (1682 MHz). The clock path asks for the
+    /// factory row, as on GP102. An owner-approved mmiotrace of stock 580.178.04 on this board (2026-12-13)
+    /// shows the first request at CUDA start as 3,062,000 kHz and the governor at up to 3,870,000 kHz under
+    /// load, so the factory row is inside what the original driver runs on this board.
+    #[test]
+    #[ignore = "requires a GTX 1070 (10de:1b81) raw PROM image in GTX1070_BOARD_ROM"]
+    fn gtx1070_boost_rows_and_bounds() {
+        // The BIT pointers are valid only in the runtime image the PROM path assembles (legacy image, then
+        // the extension image, without the UEFI image).
+        let raw = std::fs::read(std::env::var_os("GTX1070_BOARD_ROM").unwrap()).unwrap();
+        let mut assembled = std::vec![0u8; raw.len()];
+        let len = gp107_voltage::assemble_prom_image(&raw, &mut assembled).unwrap();
+        let pstates = ClockPstates::from_rom(&assembled[..len]).unwrap();
+        assert_eq!(pstates.highest_target(), 3);
+        let boost = pstates.boost_clock(0).unwrap();
+        let turbo = pstates.turbo_boost_clock(0).unwrap();
+        assert_eq!((boost.frequency_mhz, turbo.frequency_mhz), (3012, 3364));
+        assert_eq!(boost.pstate_id, turbo.pstate_id);
+        let gpc = pstates.state_by_id(turbo.pstate_id).unwrap().clocks[0];
+        assert_eq!((gpc.min_mhz, gpc.max_mhz), (278, 3822));
+        // Highest GPC2CLK the original driver reached on this board in the trace.
+        const STOCK_PEAK_MHZ: u32 = 3870;
+        assert!(
+            turbo.frequency_mhz <= u32::from(gpc.max_mhz) && turbo.frequency_mhz <= STOCK_PEAK_MHZ
+        );
+    }
+
     #[test]
     #[ignore = "requires the board ROM and a transition descriptor log from NVIDIA's driver"]
     fn stock_board_pstate_clock_bounds() {

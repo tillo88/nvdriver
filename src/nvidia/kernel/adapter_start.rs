@@ -2868,6 +2868,7 @@ fn try_gp107_runtime_clock(
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0d12, gp107_firmware::clock_prep_stage()) };
             return Ok(false);
         }
     };
