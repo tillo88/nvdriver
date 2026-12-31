@@ -1177,7 +1177,8 @@ pub const BOARDS: [Board; 3] = [
         mclk_p0_khz: MCLK_P0_KHZ,
         up: &UP_P8_TO_P0_GTX_1070,
         down: &DOWN_P0_TO_P8_GTX_1070,
-        cold_up: None,
+        // Experiment: reuse the traced 1070 Ti cold list (same die, same GDDR5) on this board.
+        cold_up: Some(&UP_COLD_P8_TO_P0),
     },
 ];
 
@@ -2025,8 +2026,9 @@ mod gtx1070_tests {
     fn board_entry_and_scope() {
         let board = board_for(PCI_ID_GTX_1070).unwrap();
         assert_eq!((board.gddr5x, board.mclk_p0_khz), (false, MCLK_P0_KHZ));
-        // No capture of the original driver's first load after power-on on this board.
-        assert!(board.cold_up.is_none());
+        // No capture of the original driver's first load after power-on on this board;
+        // the cold list of the 1070 Ti is reused as an experiment.
+        assert!(board.cold_up.is_some());
         assert_eq!(board.fbpa_050_rmw(0xff10_04fd, true), 0xff10_10fd);
         assert_eq!(board.fbpa_050_rmw(0xff10_10ec, false), 0xff10_04ec);
         // Values read on the board with no driver bound (2026-12-22).
