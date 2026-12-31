@@ -1177,7 +1177,8 @@ pub const BOARDS: [Board; 3] = [
         mclk_p0_khz: MCLK_P0_KHZ,
         up: &UP_P8_TO_P0_GTX_1070,
         down: &DOWN_P0_TO_P8_GTX_1070,
-        // Experiment: reuse the traced 1070 Ti cold list (same die, same GDDR5) on this board.
+        // Cold boot: the 1070 Ti list is reused (same die, same GDDR5); verified on a GTX 1070
+        // cold boot 2026-12-27: MCLK 4006 MHz, CUDA D2D 206.7 GB/s (21.9 without the list).
         cold_up: Some(&UP_COLD_P8_TO_P0),
     },
 ];
@@ -1714,8 +1715,10 @@ mod gtx1080_tests {
 // P0 script, and the way down: the stock driver went P0 -> P8 in one PLL script and one retrain,
 // not through P2 and P5. No script holds a pad-calibration word.
 //
-// Not traced on this board: the stock driver's first load after power-on (`cold_up` is `None`,
-// so a card that is not in the P8 entry state is left alone).
+// Not traced on this board: the stock driver's first load after power-on. The board reuses the
+// traced 1070 Ti `UP_COLD_P8_TO_P0` list (`Board::cold_up`), under the same entry guard as the
+// 1070 Ti; verified on a GTX 1070 cold boot 2026-12-27: MCLK 4006 MHz, CUDA D2D 206.7 GB/s
+// (21.9 without), qwen3.5:9b 3.9 -> 20.7 tok/s, ling-3.0-tiny 22.1 -> 30.8 tok/s.
 // ---------------------------------------------------------------------------------------------
 
 pub const PCI_ID_GTX_1070: u32 = 0x1b81_10de;

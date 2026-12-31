@@ -40,7 +40,7 @@ const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 const FLL_LOCK_ENABLED: u32 = gp107_clock_fll::FLL_LOCK_ENABLED;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
-const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
+pub(super) const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
     (GPC2CLK, 3, 0x1e0200), (GPC2CLK, 4, 0x1e0600),
     (GPC2CLK, 5, 0x1e0a00), (GPC2CLK, 6, 0x1e0e00),
     (GPC2CLK, 7, 0x1e1200), (GPC2CLK, 8, 0x1e1600),
@@ -492,12 +492,18 @@ impl BoardGroups {
 
     pub(super) fn is_gp102(&self) -> bool { self.gp102 }
 
-    /// Read the board's own legacy image from ACPI before locking its BAR.
+    /// Read the board's own legacy image from ACPI before locking its BAR. The caller passes the
+    /// boot word, device id, Boost 3.0 switch and GPC-absence mask it read while BAR0 was locked,
+    /// so the groups built here match the PROM path (`from_prom`).
     #[inline(never)]
     pub(super) unsafe fn from_acpi(
         pci: *mut c_void,
         fuses: &gp107_clock_vin::Fuses,
         gp102: bool,
+        boot0: u32,
+        pci_id: u32,
+        boost3: bool,
+        absent_gpc: u32,
     ) -> Result<Self, i32> {
         unsafe {
             let mut header = ImageBuffer::allocate(PAGE as usize)?;
@@ -522,8 +528,14 @@ impl BoardGroups {
             }
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+            let boost3_delta_khz = if boost3 {
+                gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id)
+                    .map_or(0, |cfg| cfg.factory_delta_khz)
+            } else {
+                0
+            };
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, 0, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz, absent_gpc)?,
                 rom: image,
             };
             Ok(Self { voltage, clock, gp102 })

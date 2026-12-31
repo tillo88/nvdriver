@@ -6,11 +6,13 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
     gp107_acr::{self, AcrFirmware, StockLoad},
+    gp107_clock_fll,
     gp107_pmu_init::Framebuffer,
     gp107_sec2::{self, GP107_SEC2 as SEC2},
     gp107_wpr::{
         self, AuxiliaryWprClients, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
     },
+    gp10x_boost3, gp10x_gpc_absent, gp10x_mclk_p0,
 };
 
 use crate::{
@@ -2127,6 +2129,19 @@ pub(crate) fn prepare_runtime_clock(
     unsafe { nv_rs_bringup_note(pci, 0x4c47_0d10, fuses.revision) };
     pmu::clock_prep_stage_reset();
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
+    // The ACPI `_ROM` path builds the same clock groups as the PROM path: it needs the same
+    // GPC-absence mask and the Boost 3.0 factory delta, so read their inputs here while BAR0 is
+    // still locked and pass them to `from_acpi`.
+    let boot0 = guard.read(0x0000_0000)?;
+    let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+    let boost3 = gp10x_boost3::Boost3Mode::from_param(crate::adapter_start::effective_gp10x_boost3(pci))
+        == gp10x_boost3::Boost3Mode::Enable;
+    let mut absent_gpc = 0u32;
+    for &(_, id, base) in &pmu::FLL_CONTROLLERS[..gp107_clock_fll::gpc_fll_count(boot0)] {
+        if gp10x_gpc_absent::pri_no_such_gpc(guard.read(base)?) {
+            absent_gpc |= 1 << id;
+        }
+    }
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
         sec2_hwcfg: guard.read(SEC2 + 0x108)?,
@@ -2134,7 +2149,9 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = match unsafe { pmu::BoardGroups::from_acpi(pci, &fuses, gp102) } {
+    let board = match unsafe {
+        pmu::BoardGroups::from_acpi(pci, &fuses, gp102, boot0, pci_id, boost3, absent_gpc)
+    } {
         Ok(board) => board,
         Err(acpi_error) if gp102 => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_0d11, acpi_error as u32) };
