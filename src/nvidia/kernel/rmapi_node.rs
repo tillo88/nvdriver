@@ -378,6 +378,15 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_window_end(gpu_id: u32) -> Option<u64> {
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|e| e.pascal_userd_bar1_window_end())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pascal_userd_offset(
     gpu_id: u32,
     address: u64,
@@ -2369,8 +2378,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 Some(v)
             };
+            // Pascal: keep VRAM allocations out of the USERD BAR1 window
+            // [2 MiB, 2 MiB + pool) so BAR1 offsets of allocations stay usable.
+            let video_base = pascal_userd_bar1_window_end(gpu_id).unwrap_or(0);
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                base: video_base,
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
